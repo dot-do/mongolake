@@ -14,6 +14,7 @@ This document describes the internal architecture of MongoLake, a MongoDB-compat
 - [Wire Protocol](#wire-protocol)
 - [Storage Layer](#storage-layer)
 - [Iceberg Integration](#iceberg-integration)
+- [Read Consistency Model](#read-consistency-model)
 
 ---
 
@@ -760,6 +761,129 @@ Key configuration constants are centralized in `src/constants.ts`:
 | `DEFAULT_COMPACTION_MIN_BLOCK_SIZE` | 2MB | Minimum block size for compaction |
 | `DEFAULT_COMPACTION_TARGET_BLOCK_SIZE` | 4MB | Target merged block size |
 | `MAX_WIRE_MESSAGE_SIZE` | 48MB | Maximum wire protocol message size |
+
+---
+
+## Read Consistency Model
+
+MongoLake has two distinct read paths with different consistency guarantees. Understanding these is critical for choosing the right approach for your use case.
+
+### Two Read Paths
+
+```
+                                   Read Request
+                                        │
+                    ┌───────────────────┴───────────────────┐
+                    │                                       │
+                    ▼                                       ▼
+        ┌───────────────────────┐             ┌───────────────────────┐
+        │   Client Library      │             │    Worker API         │
+        │   (Collection class)  │             │    (via ShardDO)      │
+        └───────────┬───────────┘             └───────────┬───────────┘
+                    │                                     │
+                    │ Direct Storage Read                 │ ShardDO Query
+                    │                                     │
+                    ▼                                     ▼
+        ┌───────────────────────┐             ┌───────────────────────┐
+        │   R2 Parquet Files    │             │   In-Memory Buffer    │
+        │   (Flushed Data)      │             │   +                   │
+        │                       │             │   R2 Parquet Files    │
+        └───────────────────────┘             └───────────────────────┘
+                    │                                     │
+                    ▼                                     ▼
+            EVENTUAL CONSISTENCY                 STRONG CONSISTENCY
+            (may miss recent writes)           (sees all writes)
+```
+
+### Path 1: Client Library (Eventual Consistency)
+
+The `Collection` class in `src/client/collection.ts` reads directly from storage:
+
+```typescript
+import { createClient } from 'mongolake';
+
+const client = createClient({ local: '.mongolake' });
+const docs = await client.db('mydb').collection('users').find({}).toArray();
+// ⚠️ May not see unflushed writes from ShardDO buffer
+```
+
+**Characteristics:**
+- Reads only from flushed Parquet files in R2/filesystem
+- Does NOT see unflushed writes in ShardDO's in-memory buffer
+- Faster (no coordinator overhead)
+- Best for analytics, reporting, and batch processing
+
+### Path 2: Worker API (Strong Consistency)
+
+The Worker routes all queries through ShardDO:
+
+```typescript
+// Worker routes to ShardDO which merges buffer + R2
+const response = await fetch('https://worker.example.com/api/db/users');
+// ✓ Sees all writes including unflushed buffer data
+```
+
+**Characteristics:**
+- Queries ShardDO which merges in-memory buffer with R2 data
+- Sees ALL writes, including unflushed data
+- Slightly higher latency (coordinator hop)
+- Required for read-after-write consistency
+
+### Consistency Levels
+
+MongoLake supports three consistency levels via the `readConsistency` option:
+
+| Level | Description | Use Case |
+|-------|-------------|----------|
+| `eventual` | Read from storage only | Analytics, batch processing |
+| `strong` | Read through ShardDO (buffer + storage) | User-facing queries |
+| `session` | Read-your-writes with `afterToken` | After write in same session |
+
+### Session Consistency Example
+
+```typescript
+// Write returns a readToken
+const result = await collection.insertOne({ name: 'Alice' });
+console.log(result.readToken); // "shard-0:42"
+
+// Use afterToken to ensure read sees the write
+const docs = await collection.find({}, {
+  readConsistency: 'session',
+  afterToken: result.readToken,
+}).toArray();
+// ✓ Guaranteed to see the inserted document
+```
+
+### When to Use Each Approach
+
+| Scenario | Recommended | Consistency |
+|----------|-------------|-------------|
+| Local development | Client library | Eventual |
+| Unit/integration tests | Client library | Eventual |
+| Analytics queries | Client library | Eventual |
+| Batch ETL jobs | Client library | Eventual |
+| User dashboard reads | Worker API | Strong |
+| Read after POST/PUT | Worker API + afterToken | Session |
+| Real-time applications | Worker API | Strong |
+
+### Design Rationale
+
+This dual-path architecture is intentional:
+
+1. **Performance**: Analytics workloads can bypass ShardDO for faster direct storage access
+2. **Scalability**: Direct storage reads scale horizontally without coordinator bottleneck
+3. **Flexibility**: Applications choose the consistency level appropriate for each use case
+4. **Lakehouse Integration**: DuckDB/Spark can read Parquet files directly with eventual consistency
+
+### Trade-offs
+
+| Aspect | Client Library | Worker API |
+|--------|---------------|------------|
+| Latency | Lower | Higher (coordinator hop) |
+| Throughput | Higher | Limited by ShardDO |
+| Consistency | Eventual | Strong |
+| Buffer visibility | No | Yes |
+| Lakehouse compatible | Yes | N/A |
 
 ---
 

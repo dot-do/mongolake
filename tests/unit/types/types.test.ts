@@ -157,9 +157,9 @@ describe('Branded Types Helper Functions', () => {
       expect(id).toBe(hexString);
     });
 
-    it('should create DocumentId from empty string', () => {
-      const id: DocumentId = toDocumentId('');
-      expect(id).toBe('');
+    it('should throw for empty string', () => {
+      expect(() => toDocumentId('')).toThrow(TypeError);
+      expect(() => toDocumentId('')).toThrow('toDocumentId: id must be a non-empty string');
     });
 
     it('should create DocumentId from UUID-format string', () => {
@@ -194,9 +194,9 @@ describe('Branded Types Helper Functions', () => {
       expect(id).toBe(0);
     });
 
-    it('should create ShardId from negative integer', () => {
-      const id: ShardId = toShardId(-1);
-      expect(id).toBe(-1);
+    it('should throw for negative integer', () => {
+      expect(() => toShardId(-1)).toThrow(TypeError);
+      expect(() => toShardId(-1)).toThrow('toShardId: id must be a non-negative integer');
     });
 
     it('should create ShardId from large integer', () => {
@@ -231,14 +231,14 @@ describe('Branded Types Helper Functions', () => {
       expect(name).toBe('users');
     });
 
-    it('should create CollectionName from dot-notation string', () => {
-      const name: CollectionName = toCollectionName('system.users');
-      expect(name).toBe('system.users');
+    it('should throw for system. prefix', () => {
+      expect(() => toCollectionName('system.users')).toThrow(TypeError);
+      expect(() => toCollectionName('system.users')).toThrow('toCollectionName');
     });
 
-    it('should create CollectionName from empty string', () => {
-      const name: CollectionName = toCollectionName('');
-      expect(name).toBe('');
+    it('should throw for empty string', () => {
+      expect(() => toCollectionName('')).toThrow(TypeError);
+      expect(() => toCollectionName('')).toThrow('toCollectionName');
     });
 
     it('should preserve string value', () => {
@@ -260,9 +260,9 @@ describe('Branded Types Helper Functions', () => {
       expect(name).toBe('mydb');
     });
 
-    it('should create DatabaseName from empty string', () => {
-      const name: DatabaseName = toDatabaseName('');
-      expect(name).toBe('');
+    it('should throw for empty string', () => {
+      expect(() => toDatabaseName('')).toThrow(TypeError);
+      expect(() => toDatabaseName('')).toThrow('toDatabaseName');
     });
 
     it('should handle reserved database names', () => {

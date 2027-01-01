@@ -8,6 +8,7 @@
 import type { ExtractedCommand } from '../message-parser.js';
 import {
   buildSuccessResponse,
+  buildErrorResponse,
 } from '../bson-serializer.js';
 import {
   WIRE_PROTOCOL_SERVER_VERSION,
@@ -15,6 +16,7 @@ import {
   WIRE_PROTOCOL_VERSION_MAX,
 } from '../../constants.js';
 import type { CommandContext, CommandResult, CommandHandler, Document } from './types.js';
+import { getScramAuthenticator } from './scram-authenticator.js';
 
 // ============================================================================
 // Server Info Helper
@@ -267,28 +269,111 @@ export async function handleGetFreeMonitoringStatus(
 }
 
 export async function handleSaslStart(
-  _cmd: ExtractedCommand,
+  cmd: ExtractedCommand,
   ctx: CommandContext
 ): Promise<CommandResult> {
-  // Simplified SASL handling - accept any auth for now
+  const mechanism = cmd.body.mechanism as string | undefined;
+  const payload = cmd.body.payload as Uint8Array | undefined;
+
+  if (!mechanism) {
+    return {
+      response: buildErrorResponse(
+        ctx.requestId + 1,
+        ctx.requestId,
+        18,
+        'Missing required field: mechanism',
+        'AuthenticationFailed'
+      ),
+    };
+  }
+
+  if (!payload) {
+    return {
+      response: buildErrorResponse(
+        ctx.requestId + 1,
+        ctx.requestId,
+        18,
+        'Missing required field: payload',
+        'AuthenticationFailed'
+      ),
+    };
+  }
+
+  const authenticator = getScramAuthenticator();
+  const result = await authenticator.saslStart(mechanism, payload);
+
+  if (result.error) {
+    return {
+      response: buildErrorResponse(
+        ctx.requestId + 1,
+        ctx.requestId,
+        result.errorCode ?? 18,
+        result.error,
+        'AuthenticationFailed'
+      ),
+    };
+  }
+
   return {
     response: buildSuccessResponse(ctx.requestId + 1, ctx.requestId, {
-      conversationId: 1,
-      done: true,
-      payload: new Uint8Array(0),
+      conversationId: result.conversationId,
+      done: result.done,
+      payload: result.payload,
     }),
   };
 }
 
 export async function handleSaslContinue(
-  _cmd: ExtractedCommand,
+  cmd: ExtractedCommand,
   ctx: CommandContext
 ): Promise<CommandResult> {
+  const conversationId = cmd.body.conversationId as number | undefined;
+  const payload = cmd.body.payload as Uint8Array | undefined;
+
+  if (conversationId === undefined) {
+    return {
+      response: buildErrorResponse(
+        ctx.requestId + 1,
+        ctx.requestId,
+        18,
+        'Missing required field: conversationId',
+        'AuthenticationFailed'
+      ),
+    };
+  }
+
+  if (!payload) {
+    return {
+      response: buildErrorResponse(
+        ctx.requestId + 1,
+        ctx.requestId,
+        18,
+        'Missing required field: payload',
+        'AuthenticationFailed'
+      ),
+    };
+  }
+
+  const authenticator = getScramAuthenticator();
+  const result = await authenticator.saslContinue(conversationId, payload);
+
+  if (result.error) {
+    return {
+      response: buildErrorResponse(
+        ctx.requestId + 1,
+        ctx.requestId,
+        result.errorCode ?? 18,
+        result.error,
+        'AuthenticationFailed'
+      ),
+    };
+  }
+
   return {
     response: buildSuccessResponse(ctx.requestId + 1, ctx.requestId, {
-      conversationId: 1,
-      done: true,
-      payload: new Uint8Array(0),
+      conversationId: result.conversationId,
+      done: result.done,
+      payload: result.payload,
     }),
   };
 }

@@ -4,6 +4,40 @@
  * MongoDB-compatible collection class with CRUD operations.
  * Uses composition pattern with services for index management,
  * change streams, validation, and auditing.
+ *
+ * ## Consistency Model
+ *
+ * This Collection class reads directly from storage (R2/filesystem), providing
+ * **eventual consistency**. This means:
+ *
+ * - Reads may not see recent writes that haven't been flushed from ShardDO's buffer
+ * - Best suited for analytics queries where slight staleness is acceptable
+ * - Faster than going through ShardDO since it skips the coordinator
+ *
+ * ### When to use this class vs Worker API:
+ *
+ * | Use Case | Recommended Approach | Consistency |
+ * |----------|---------------------|-------------|
+ * | Local development/testing | Collection class | Eventual |
+ * | Analytics/reporting | Collection class | Eventual |
+ * | User-facing reads | Worker API (ShardDO) | Strong |
+ * | Read-after-write | Worker API with afterToken | Session |
+ *
+ * ### For Strong Consistency
+ *
+ * If you need to see all writes including unflushed data, route queries through
+ * the Worker API which uses ShardDO:
+ *
+ * ```typescript
+ * // Strong consistency via Worker
+ * const response = await fetch('https://worker.example.com/api/db/collection', {
+ *   method: 'GET',
+ *   headers: { 'Content-Type': 'application/json' },
+ * });
+ * ```
+ *
+ * @see {@link FindOptions.readConsistency} for consistency level documentation
+ * @see docs/ARCHITECTURE.md section on "Read Consistency Model"
  */
 
 import type {

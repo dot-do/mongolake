@@ -9,7 +9,17 @@
 // ============================================================================
 
 // MongoLake client and factory functions
-export { MongoLake, createClient, createDatabase } from './mongo-lake.js';
+export {
+  MongoLake,
+  createClient,
+  createDatabase,
+  PartialRollbackError,
+} from './mongo-lake.js';
+export type {
+  RollbackStatus,
+  RollbackResult,
+  RollbackRecoveryLogEntry,
+} from './mongo-lake.js';
 
 // Database and Collection classes
 export { Database, type CollectionOptions } from './database.js';
@@ -133,6 +143,8 @@ export type {
   ProjectionQuery,
   SortQuery,
   ConnectionOptions as TypesConnectionOptions,
+  // Consistency types
+  ReadConsistency,
 } from '@types';
 
 // Branded type runtime validation helpers

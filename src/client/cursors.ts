@@ -16,6 +16,7 @@ import {
   type CursorOptions,
   type DocumentSource,
 } from '@mongolake/cursor/index.js';
+import { DEFAULT_MAX_TOARRAY_LIMIT } from '@mongolake/constants.js';
 import type { Collection } from './collection.js';
 import type { TimeTravelCollection } from './time-travel.js';
 
@@ -167,6 +168,7 @@ export class TimeTravelFindCursor<T extends Document = Document> {
   private _options: FindOptions;
   private _executed: boolean = false;
   private _results: WithId<T>[] = [];
+  private _position: number = 0;
 
   constructor(
     private collection: TimeTravelCollection<T>,
@@ -210,14 +212,45 @@ export class TimeTravelFindCursor<T extends Document = Document> {
   }
 
   /**
-   * Execute and return all results
+   * Execute and return all results.
+   *
+   * Note: To prevent OOM in memory-constrained environments (e.g., Cloudflare Workers
+   * with 128MB limit), this method applies a default maximum limit of DEFAULT_MAX_TOARRAY_LIMIT
+   * documents unless the user has explicitly set a higher limit via .limit().
+   * For larger result sets, use streaming cursors or iterate with for-await-of.
+   *
+   * @returns Array of all results (up to the effective limit)
    */
   async toArray(): Promise<WithId<T>[]> {
     if (!this._executed) {
       this._results = await this.collection.readDocuments(this._filter, this._options);
       this._executed = true;
     }
-    return this._results;
+
+    // Calculate remaining results from current position
+    const remaining = this._results.slice(this._position);
+
+    // Apply effective limit: user-specified limit takes precedence, otherwise apply default max
+    const userLimit = this._options.limit;
+    const effectiveLimit = userLimit !== undefined
+      ? userLimit - this._position
+      : DEFAULT_MAX_TOARRAY_LIMIT - this._position;
+
+    const result = remaining.slice(0, Math.max(0, effectiveLimit));
+
+    // Log warning if default limit was applied and there were more documents
+    if (userLimit === undefined && remaining.length > effectiveLimit) {
+      console.warn(
+        `[MongoLake] toArray() returned ${result.length} documents (default limit: ${DEFAULT_MAX_TOARRAY_LIMIT}). ` +
+        `${remaining.length - result.length} additional documents were truncated. ` +
+        `Use .limit() for explicit control or streaming cursors for large result sets.`
+      );
+    }
+
+    // Update position to reflect consumed documents
+    this._position += result.length;
+
+    return result;
   }
 
   /**
@@ -249,18 +282,32 @@ export class TimeTravelFindCursor<T extends Document = Document> {
   }
 
   /**
+   * Internal method to ensure results are loaded without advancing position.
+   * Used by hasNext() and next() which manage position themselves.
+   */
+  private async _ensureExecuted(): Promise<void> {
+    if (!this._executed) {
+      this._results = await this.collection.readDocuments(this._filter, this._options);
+      this._executed = true;
+    }
+  }
+
+  /**
    * Check if cursor has more results
    */
   async hasNext(): Promise<boolean> {
-    const results = await this.toArray();
-    return results.length > 0;
+    await this._ensureExecuted();
+    return this._position < this._results.length;
   }
 
   /**
    * Get next document
    */
   async next(): Promise<WithId<T> | null> {
-    const results = await this.toArray();
-    return results.shift() || null;
+    await this._ensureExecuted();
+    if (this._position >= this._results.length) {
+      return null;
+    }
+    return this._results[this._position++] ?? null;
   }
 }

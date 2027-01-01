@@ -173,4 +173,67 @@ describe('Database', () => {
       expect(db.getPath()).toBe('myapp');
     });
   });
+
+  describe('BranchManager initialization', () => {
+    it('should handle concurrent branch() calls without double initialization', async () => {
+      const { db } = createTestDatabase('testdb');
+
+      // Call branch() concurrently multiple times
+      // This should not cause double initialization of the BranchManager
+      const branchPromises = [
+        db.branch('branch-1'),
+        db.branch('branch-2'),
+        db.branch('branch-3'),
+      ];
+
+      // All branch operations should succeed
+      const results = await Promise.all(branchPromises);
+
+      expect(results).toHaveLength(3);
+      expect(results[0].name).toBe('branch-1');
+      expect(results[1].name).toBe('branch-2');
+      expect(results[2].name).toBe('branch-3');
+
+      // Verify all branches were created
+      const branches = await db.listBranches();
+      const branchNames = branches.map(b => b.name);
+      expect(branchNames).toContain('branch-1');
+      expect(branchNames).toContain('branch-2');
+      expect(branchNames).toContain('branch-3');
+    });
+
+    it('should return the same BranchManager instance for concurrent calls', async () => {
+      const { db } = createTestDatabase('testdb2');
+
+      // Call branch() concurrently - they should all use the same manager
+      const [branch1, branch2] = await Promise.all([
+        db.branch('concurrent-a'),
+        db.branch('concurrent-b'),
+      ]);
+
+      // Both branches should have the same base commit (same manager, same snapshot)
+      expect(branch1.baseCommit).toBe(branch2.baseCommit);
+    });
+
+    it('should not have race condition with rapid sequential calls', async () => {
+      const { db } = createTestDatabase('testdb3');
+
+      // Rapidly call branch operations without awaiting
+      const promises: Promise<unknown>[] = [];
+      for (let i = 0; i < 5; i++) {
+        promises.push(db.branch(`rapid-${i}`));
+      }
+
+      // All should succeed without errors
+      const results = await Promise.all(promises);
+      expect(results).toHaveLength(5);
+
+      // Verify all branches exist
+      const branches = await db.listBranches();
+      const branchNames = branches.map(b => b.name);
+      for (let i = 0; i < 5; i++) {
+        expect(branchNames).toContain(`rapid-${i}`);
+      }
+    });
+  });
 });

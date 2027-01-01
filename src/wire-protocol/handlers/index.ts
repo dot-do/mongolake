@@ -127,3 +127,18 @@ export {
   handleDropIndexes,
   handleListIndexes,
 } from './index-handler.js';
+
+// SCRAM authentication
+export {
+  ScramAuthenticator,
+  InMemoryCredentialStore,
+  getScramAuthenticator,
+  getCredentialStore,
+  configureScramAuthenticator,
+  resetScramAuthenticator,
+  generateStoredCredentials,
+  type StoredCredentials,
+  type CredentialStore,
+  type ScramAuthenticatorConfig,
+  type SaslResult,
+} from './scram-authenticator.js';

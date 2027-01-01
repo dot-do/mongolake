@@ -49,8 +49,7 @@ export class Database {
   private collections: Map<string, Collection<Document>> = new Map();
   private branchCollections: Map<string, BranchCollection<Document>> = new Map();
   private branchStore: BranchStore;
-  private branchManager: BranchManager | null = null;
-  private branchManagerInitialized: boolean = false;
+  private branchManagerPromise: Promise<BranchManager> | null = null;
 
   constructor(
     public readonly name: string,
@@ -62,21 +61,27 @@ export class Database {
 
   /**
    * Get or create the branch manager (lazy initialization)
+   * Uses Promise-based locking to prevent race conditions during concurrent initialization.
    * @internal
    */
   private async getBranchManager(): Promise<BranchManager> {
-    if (!this.branchManager) {
-      this.branchManager = new BranchManager(this.storage, this.name);
+    if (!this.branchManagerPromise) {
+      this.branchManagerPromise = this.initializeBranchManager();
     }
+    return this.branchManagerPromise;
+  }
 
-    if (!this.branchManagerInitialized) {
-      // Initialize with a default snapshot based on current time
-      const initialSnapshot = `snapshot-${Date.now()}`;
-      await this.branchManager.initialize(initialSnapshot);
-      this.branchManagerInitialized = true;
-    }
-
-    return this.branchManager;
+  /**
+   * Initialize the branch manager with a snapshot.
+   * This method is only called once, even under concurrent access.
+   * @internal
+   */
+  private async initializeBranchManager(): Promise<BranchManager> {
+    const manager = new BranchManager(this.storage, this.name);
+    // Initialize with a default snapshot based on current time
+    const initialSnapshot = `snapshot-${Date.now()}`;
+    await manager.initialize(initialSnapshot);
+    return manager;
   }
 
   /**

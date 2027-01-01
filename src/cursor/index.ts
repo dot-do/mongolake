@@ -6,6 +6,7 @@
  */
 
 import type { Document, WithId, Filter, FindOptions, CorruptionCallback } from '@types';
+import { DEFAULT_MAX_TOARRAY_LIMIT } from '@mongolake/constants.js';
 
 // ============================================================================
 // Types
@@ -389,7 +390,12 @@ export class Cursor<T extends Document = Document> implements AsyncIterable<With
   /**
    * Get all remaining documents as an array.
    *
-   * @returns Array of all remaining documents
+   * Note: To prevent OOM in memory-constrained environments (e.g., Cloudflare Workers
+   * with 128MB limit), this method applies a default maximum limit of DEFAULT_MAX_TOARRAY_LIMIT
+   * documents unless the user has explicitly set a higher limit via .limit().
+   * For larger result sets, use streaming cursors or iterate with for-await-of.
+   *
+   * @returns Array of all remaining documents (up to the effective limit)
    */
   async toArray(): Promise<WithId<T>[]> {
     if (this.state.closed) {
@@ -403,10 +409,22 @@ export class Cursor<T extends Document = Document> implements AsyncIterable<With
     // Get remaining documents
     const remaining = results.slice(this.state.position);
 
-    // Apply limit if needed
-    const result = this._limit !== undefined
-      ? remaining.slice(0, this._limit - this.state.totalProcessed)
-      : remaining;
+    // Apply effective limit: user-specified limit takes precedence, otherwise apply default max
+    // If user explicitly set a limit (even higher than default), respect it
+    const effectiveLimit = this._limit !== undefined
+      ? this._limit - this.state.totalProcessed
+      : DEFAULT_MAX_TOARRAY_LIMIT - this.state.totalProcessed;
+
+    const result = remaining.slice(0, Math.max(0, effectiveLimit));
+
+    // Log warning if default limit was applied and there were more documents
+    if (this._limit === undefined && remaining.length > effectiveLimit) {
+      console.warn(
+        `[MongoLake] toArray() returned ${result.length} documents (default limit: ${DEFAULT_MAX_TOARRAY_LIMIT}). ` +
+        `${remaining.length - result.length} additional documents were truncated. ` +
+        `Use .limit() for explicit control or streaming cursors for large result sets.`
+      );
+    }
 
     // Update state
     this.state.position = results.length;
@@ -855,14 +873,35 @@ export class StreamingCursor<T extends Document = Document> implements AsyncIter
    * Get all remaining documents as an array.
    * Warning: This loads all documents into memory, defeating the purpose of streaming.
    * Use for-await-of or batches() for memory-efficient processing.
+   *
+   * Note: To prevent OOM in memory-constrained environments (e.g., Cloudflare Workers
+   * with 128MB limit), this method applies a default maximum limit of DEFAULT_MAX_TOARRAY_LIMIT
+   * documents unless the user has explicitly set a higher limit via .limit().
    */
   async toArray(): Promise<WithId<T>[]> {
     if (this.state.closed) return [];
 
     const results: WithId<T>[] = [];
 
+    // Apply effective limit: user-specified limit takes precedence, otherwise apply default max
+    const effectiveLimit = this._limit ?? DEFAULT_MAX_TOARRAY_LIMIT;
+    let truncated = false;
+
     for await (const doc of this) {
+      if (results.length >= effectiveLimit) {
+        truncated = true;
+        break;
+      }
       results.push(doc);
+    }
+
+    // Log warning if default limit was applied and there were more documents
+    if (this._limit === undefined && truncated) {
+      console.warn(
+        `[MongoLake] toArray() returned ${results.length} documents (default limit: ${DEFAULT_MAX_TOARRAY_LIMIT}). ` +
+        `Additional documents were truncated. ` +
+        `Use .limit() for explicit control or iterate with for-await-of for large result sets.`
+      );
     }
 
     return results;

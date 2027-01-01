@@ -51,6 +51,130 @@ interface DocumentSnapshot {
   operationType: 'insert' | 'update' | 'replace' | 'delete';
 }
 
+/**
+ * Result of a single rollback operation.
+ */
+interface RollbackOperationResult {
+  /** The snapshot that was rolled back */
+  snapshot: DocumentSnapshot;
+  /** Whether the rollback succeeded */
+  success: boolean;
+  /** Error if rollback failed */
+  error?: Error;
+  /** Number of retry attempts made */
+  retryAttempts: number;
+}
+
+/**
+ * Overall status of a rollback operation.
+ */
+export type RollbackStatus = 'complete' | 'partial' | 'failed';
+
+/**
+ * Result of a transaction rollback.
+ */
+export interface RollbackResult {
+  /** Overall rollback status */
+  status: RollbackStatus;
+  /** Total number of snapshots to rollback */
+  totalSnapshots: number;
+  /** Number of successful rollbacks */
+  successfulRollbacks: number;
+  /** Number of failed rollbacks */
+  failedRollbacks: number;
+  /** Details of each rollback operation */
+  operations: RollbackOperationResult[];
+  /** Whether the database state is consistent */
+  isConsistent: boolean;
+  /** Recovery log ID if any rollbacks failed */
+  recoveryLogId?: string;
+}
+
+/**
+ * Recovery log entry for failed rollbacks.
+ * Can be used by administrators to manually recover.
+ */
+export interface RollbackRecoveryLogEntry {
+  /** Unique identifier for this recovery log */
+  id: string;
+  /** Timestamp when the rollback was attempted */
+  timestamp: number;
+  /** Session ID if available */
+  sessionId?: string;
+  /** Transaction number if available */
+  transactionNumber?: number;
+  /** Snapshots that failed to rollback */
+  failedSnapshots: Array<{
+    snapshot: DocumentSnapshot;
+    error: string;
+    lastAttempt: number;
+  }>;
+  /** Snapshots that were successfully rolled back */
+  successfulSnapshots: DocumentSnapshot[];
+  /** Overall status */
+  status: RollbackStatus;
+}
+
+/**
+ * Configuration for rollback retry behavior.
+ */
+interface RollbackRetryConfig {
+  /** Maximum number of retry attempts per operation */
+  maxRetries: number;
+  /** Base delay between retries in milliseconds */
+  baseDelayMs: number;
+  /** Maximum delay between retries in milliseconds */
+  maxDelayMs: number;
+  /** Whether to use exponential backoff */
+  exponentialBackoff: boolean;
+}
+
+/**
+ * Error thrown when a transaction rollback is incomplete.
+ * This indicates that the database may be in an inconsistent state.
+ */
+export class PartialRollbackError extends Error {
+  /** The rollback result with details */
+  public readonly rollbackResult: RollbackResult;
+  /** The original error that triggered the rollback */
+  public readonly originalError: Error;
+  /** Recovery log ID for manual recovery */
+  public readonly recoveryLogId?: string;
+
+  constructor(message: string, rollbackResult: RollbackResult, originalError: Error) {
+    super(message);
+    this.name = 'PartialRollbackError';
+    this.rollbackResult = rollbackResult;
+    this.originalError = originalError;
+    this.recoveryLogId = rollbackResult.recoveryLogId;
+
+    // Ensure proper prototype chain for instanceof checks
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+
+  /**
+   * Get a detailed description of the rollback failure.
+   */
+  getDetails(): string {
+    const { status, totalSnapshots, successfulRollbacks, failedRollbacks, recoveryLogId } = this.rollbackResult;
+    return [
+      `Rollback Status: ${status}`,
+      `Total Snapshots: ${totalSnapshots}`,
+      `Successful Rollbacks: ${successfulRollbacks}`,
+      `Failed Rollbacks: ${failedRollbacks}`,
+      `Recovery Log ID: ${recoveryLogId ?? 'none'}`,
+      `Original Error: ${this.originalError.message}`,
+    ].join('\n');
+  }
+
+  /**
+   * Check if this error indicates an inconsistent database state.
+   */
+  isInconsistent(): boolean {
+    return !this.rollbackResult.isConsistent;
+  }
+}
+
 // ============================================================================
 // Factory Functions
 // ============================================================================
@@ -354,26 +478,154 @@ export class MongoLake {
       }
     } catch (error) {
       // Rollback all applied changes in reverse order
-      await this.rollbackSnapshots(snapshots);
+      const rollbackResult = await this.rollbackSnapshots(snapshots);
+
+      // If rollback was incomplete, wrap the error with rollback status
+      if (!rollbackResult.isConsistent) {
+        const originalError = error instanceof Error ? error : new Error(String(error));
+        throw new PartialRollbackError(
+          `Transaction failed and rollback was incomplete: ${originalError.message}`,
+          rollbackResult,
+          originalError
+        );
+      }
+
       throw error;
     }
   }
+
+  /** Recovery logs for failed rollbacks */
+  private recoveryLogs: Map<string, RollbackRecoveryLogEntry> = new Map();
+
+  /** Default retry configuration for rollbacks */
+  private readonly rollbackRetryConfig: RollbackRetryConfig = {
+    maxRetries: 3,
+    baseDelayMs: 100,
+    maxDelayMs: 2000,
+    exponentialBackoff: true,
+  };
 
   /**
    * Rollback document changes using captured snapshots.
    * Processes snapshots in reverse order to properly undo changes.
    *
+   * This method implements hardened rollback with:
+   * - Retry logic for transient failures
+   * - Tracking of successful and failed rollbacks
+   * - Recovery log creation for failed rollbacks
+   * - Status reporting to callers
+   *
    * @param snapshots - Array of document snapshots to restore
+   * @param sessionId - Optional session ID for logging
+   * @param transactionNumber - Optional transaction number for logging
+   * @returns RollbackResult with detailed status information
    * @internal
    */
-  private async rollbackSnapshots(snapshots: DocumentSnapshot[]): Promise<void> {
+  private async rollbackSnapshots(
+    snapshots: DocumentSnapshot[],
+    sessionId?: string,
+    transactionNumber?: number
+  ): Promise<RollbackResult> {
+    const operations: RollbackOperationResult[] = [];
+    const successfulSnapshots: DocumentSnapshot[] = [];
+    const failedSnapshots: Array<{
+      snapshot: DocumentSnapshot;
+      error: string;
+      lastAttempt: number;
+    }> = [];
+
     // Process in reverse order to undo changes correctly
     for (let i = snapshots.length - 1; i >= 0; i--) {
       const snapshot = snapshots[i]!;
-      const db = this.db(snapshot.database);
-      const collection = db.collection(snapshot.collection);
+      const result = await this.rollbackSingleSnapshot(snapshot);
+      operations.push(result);
 
+      if (result.success) {
+        successfulSnapshots.push(snapshot);
+      } else {
+        failedSnapshots.push({
+          snapshot,
+          error: result.error?.message ?? 'Unknown error',
+          lastAttempt: Date.now(),
+        });
+      }
+    }
+
+    const successfulRollbacks = operations.filter(op => op.success).length;
+    const failedRollbacks = operations.filter(op => !op.success).length;
+    const totalSnapshots = snapshots.length;
+
+    // Determine overall status
+    let status: RollbackStatus;
+    if (failedRollbacks === 0) {
+      status = 'complete';
+    } else if (successfulRollbacks === 0) {
+      status = 'failed';
+    } else {
+      status = 'partial';
+    }
+
+    const isConsistent = status === 'complete';
+    let recoveryLogId: string | undefined;
+
+    // Create recovery log if any rollbacks failed
+    if (failedRollbacks > 0) {
+      recoveryLogId = this.createRecoveryLog({
+        sessionId,
+        transactionNumber,
+        failedSnapshots,
+        successfulSnapshots,
+        status,
+      });
+
+      logger.error('Transaction rollback incomplete - recovery log created', {
+        recoveryLogId,
+        status,
+        totalSnapshots,
+        successfulRollbacks,
+        failedRollbacks,
+        sessionId,
+        transactionNumber,
+      });
+    } else {
+      logger.info('Transaction rollback completed successfully', {
+        totalSnapshots,
+        successfulRollbacks,
+        sessionId,
+        transactionNumber,
+      });
+    }
+
+    return {
+      status,
+      totalSnapshots,
+      successfulRollbacks,
+      failedRollbacks,
+      operations,
+      isConsistent,
+      recoveryLogId,
+    };
+  }
+
+  /**
+   * Rollback a single snapshot with retry logic.
+   *
+   * @param snapshot - The snapshot to rollback
+   * @returns RollbackOperationResult with success/failure details
+   * @internal
+   */
+  private async rollbackSingleSnapshot(
+    snapshot: DocumentSnapshot
+  ): Promise<RollbackOperationResult> {
+    const { maxRetries, baseDelayMs, maxDelayMs, exponentialBackoff } = this.rollbackRetryConfig;
+    let lastError: Error | undefined;
+    let retryAttempts = 0;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
+        const db = this.db(snapshot.database);
+        const collection = db.collection(snapshot.collection);
+
         switch (snapshot.operationType) {
           case 'insert':
             // Remove the inserted document
@@ -398,16 +650,208 @@ export class MongoLake {
             }
             break;
         }
-      } catch (rollbackError) {
-        // Log rollback errors but continue with remaining rollbacks
-        logger.error('Rollback failed', {
-          database: snapshot.database,
-          collection: snapshot.collection,
-          documentId: snapshot.documentId,
-          error: rollbackError instanceof Error ? rollbackError : String(rollbackError),
-        });
+
+        // Success
+        return {
+          snapshot,
+          success: true,
+          retryAttempts,
+        };
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+        retryAttempts = attempt;
+
+        // Check if this is a transient error worth retrying
+        if (attempt < maxRetries && this.isTransientError(lastError)) {
+          const delay = exponentialBackoff
+            ? Math.min(baseDelayMs * Math.pow(2, attempt), maxDelayMs)
+            : baseDelayMs;
+
+          logger.warn('Rollback failed, retrying', {
+            database: snapshot.database,
+            collection: snapshot.collection,
+            documentId: snapshot.documentId,
+            operationType: snapshot.operationType,
+            attempt: attempt + 1,
+            maxRetries,
+            delayMs: delay,
+            error: lastError.message,
+          });
+
+          await this.delay(delay);
+        } else {
+          // Non-transient error or max retries reached
+          logger.error('Rollback failed permanently', {
+            database: snapshot.database,
+            collection: snapshot.collection,
+            documentId: snapshot.documentId,
+            operationType: snapshot.operationType,
+            attempts: attempt + 1,
+            error: lastError.message,
+          });
+          break;
+        }
       }
     }
+
+    return {
+      snapshot,
+      success: false,
+      error: lastError,
+      retryAttempts,
+    };
+  }
+
+  /**
+   * Check if an error is transient and worth retrying.
+   *
+   * @param error - The error to check
+   * @returns true if the error is transient
+   * @internal
+   */
+  private isTransientError(error: Error): boolean {
+    const message = error.message.toLowerCase();
+
+    // Check for common transient error patterns
+    const transientPatterns = [
+      'network',
+      'timeout',
+      'econnreset',
+      'econnrefused',
+      'etimedout',
+      'socket hang up',
+      'connection refused',
+      'connection reset',
+      'temporarily unavailable',
+      'service unavailable',
+      'rate limit',
+      'too many requests',
+      'retry',
+      'transient',
+    ];
+
+    return transientPatterns.some(pattern => message.includes(pattern));
+  }
+
+  /**
+   * Create a recovery log entry for failed rollbacks.
+   *
+   * @param params - Parameters for the recovery log
+   * @returns The recovery log ID
+   * @internal
+   */
+  private createRecoveryLog(params: {
+    sessionId?: string;
+    transactionNumber?: number;
+    failedSnapshots: Array<{
+      snapshot: DocumentSnapshot;
+      error: string;
+      lastAttempt: number;
+    }>;
+    successfulSnapshots: DocumentSnapshot[];
+    status: RollbackStatus;
+  }): string {
+    const id = `recovery-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+
+    const entry: RollbackRecoveryLogEntry = {
+      id,
+      timestamp: Date.now(),
+      sessionId: params.sessionId,
+      transactionNumber: params.transactionNumber,
+      failedSnapshots: params.failedSnapshots,
+      successfulSnapshots: params.successfulSnapshots,
+      status: params.status,
+    };
+
+    this.recoveryLogs.set(id, entry);
+
+    return id;
+  }
+
+  /**
+   * Get a recovery log entry by ID.
+   *
+   * @param id - The recovery log ID
+   * @returns The recovery log entry or undefined
+   */
+  getRecoveryLog(id: string): RollbackRecoveryLogEntry | undefined {
+    return this.recoveryLogs.get(id);
+  }
+
+  /**
+   * Get all recovery log entries.
+   *
+   * @returns Array of all recovery log entries
+   */
+  getAllRecoveryLogs(): RollbackRecoveryLogEntry[] {
+    return Array.from(this.recoveryLogs.values());
+  }
+
+  /**
+   * Attempt to retry failed rollbacks from a recovery log.
+   *
+   * @param recoveryLogId - The recovery log ID
+   * @returns RollbackResult with updated status
+   */
+  async retryFailedRollbacks(recoveryLogId: string): Promise<RollbackResult | null> {
+    const log = this.recoveryLogs.get(recoveryLogId);
+    if (!log) {
+      return null;
+    }
+
+    const snapshotsToRetry = log.failedSnapshots.map(f => f.snapshot);
+    const result = await this.rollbackSnapshots(
+      snapshotsToRetry,
+      log.sessionId,
+      log.transactionNumber
+    );
+
+    // Update the recovery log based on new results
+    if (result.status === 'complete') {
+      // All retries succeeded, we can remove the log
+      this.recoveryLogs.delete(recoveryLogId);
+    } else {
+      // Update the log with new failure information
+      const updatedLog: RollbackRecoveryLogEntry = {
+        ...log,
+        timestamp: Date.now(),
+        failedSnapshots: result.operations
+          .filter(op => !op.success)
+          .map(op => ({
+            snapshot: op.snapshot,
+            error: op.error?.message ?? 'Unknown error',
+            lastAttempt: Date.now(),
+          })),
+        successfulSnapshots: [
+          ...log.successfulSnapshots,
+          ...result.operations.filter(op => op.success).map(op => op.snapshot),
+        ],
+        status: result.status,
+      };
+      this.recoveryLogs.set(recoveryLogId, updatedLog);
+    }
+
+    return result;
+  }
+
+  /**
+   * Clear a recovery log entry (e.g., after manual resolution).
+   *
+   * @param id - The recovery log ID
+   * @returns true if the log was cleared
+   */
+  clearRecoveryLog(id: string): boolean {
+    return this.recoveryLogs.delete(id);
+  }
+
+  /**
+   * Helper to delay execution.
+   *
+   * @param ms - Milliseconds to delay
+   * @internal
+   */
+  private delay(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
   }
 
   /**

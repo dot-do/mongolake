@@ -280,3 +280,14 @@ export const TCP_BACKPRESSURE_LOW_WATER_MARK = 8192;
 
 /** Timeout for TCP drain operations (in milliseconds) */
 export const TCP_BACKPRESSURE_TIMEOUT_MS = 30000;
+
+// ============================================================================
+// Cursor Constants
+// ============================================================================
+
+/**
+ * Default maximum documents to return from toArray() to prevent OOM in Workers.
+ * Cloudflare Workers have a 128MB memory limit, so unbounded queries can easily cause OOM.
+ * Users who need more documents should explicitly set a higher limit or use streaming cursors.
+ */
+export const DEFAULT_MAX_TOARRAY_LIMIT = 10_000;

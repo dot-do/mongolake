@@ -275,6 +275,45 @@ describe('Time Travel', () => {
       const first = await cursor.next();
       expect(first?.name).toBe('Alice');
     });
+
+    it('should correctly iterate with hasNext() and next() without mutating cache', async () => {
+      const ttCollection = collection.asOf(new Date());
+      const cursor = ttCollection.find().sort({ value: 1 });
+
+      // Iterate through all documents using hasNext/next pattern
+      const collected: string[] = [];
+      while (await cursor.hasNext()) {
+        const doc = await cursor.next();
+        if (doc) {
+          collected.push(doc.name);
+        }
+      }
+
+      // Should have collected all 4 documents
+      expect(collected).toEqual(['Alice', 'Bob', 'Charlie', 'Diana']);
+
+      // After exhaustion, hasNext should return false
+      expect(await cursor.hasNext()).toBe(false);
+
+      // After exhaustion, next should return null
+      expect(await cursor.next()).toBeNull();
+    });
+
+    it('should return null from next() when cursor is exhausted', async () => {
+      const ttCollection = collection.asOf(new Date());
+      const cursor = ttCollection.find().sort({ value: 1 });
+
+      // Exhaust the cursor
+      await cursor.next(); // Alice
+      await cursor.next(); // Bob
+      await cursor.next(); // Charlie
+      await cursor.next(); // Diana
+
+      // Additional calls should return null
+      expect(await cursor.next()).toBeNull();
+      expect(await cursor.next()).toBeNull();
+      expect(await cursor.hasNext()).toBe(false);
+    });
   });
 
   // --------------------------------------------------------------------------

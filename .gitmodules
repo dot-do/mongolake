@@ -1,0 +1,3 @@
+[submodule ".do/mongolake"]
+	path = .do/mongolake
+	url = https://github.com/dot-do/mongolake.git

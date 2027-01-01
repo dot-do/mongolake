@@ -17,18 +17,46 @@ export type ShardId = Brand<number, 'ShardId'>;
 export type CollectionName = Brand<string, 'CollectionName'>;
 export type DatabaseName = Brand<string, 'DatabaseName'>;
 
-// Helper functions to create branded types
+// Helper functions to create branded types with validation
 export function toDocumentId(id: string): DocumentId {
+  if (typeof id !== 'string' || id.length === 0) {
+    throw new TypeError('toDocumentId: id must be a non-empty string');
+  }
   return id as DocumentId;
 }
 export function toShardId(id: number): ShardId {
+  if (typeof id !== 'number' || !Number.isInteger(id) || id < 0) {
+    throw new TypeError('toShardId: id must be a non-negative integer');
+  }
   return id as ShardId;
 }
 export function toCollectionName(name: string): CollectionName {
+  if (!isCollectionNameValid(name)) {
+    throw new TypeError(
+      'toCollectionName: name must be 1-120 characters, cannot start with "system.", cannot contain "$" or null characters'
+    );
+  }
   return name as CollectionName;
 }
 export function toDatabaseName(name: string): DatabaseName {
+  if (!isDatabaseNameValid(name)) {
+    throw new TypeError(
+      'toDatabaseName: name must be 1-64 characters, cannot contain /\\. "$*<>:|? or null characters'
+    );
+  }
   return name as DatabaseName;
+}
+
+// Internal validation helpers used by factory functions
+// These are separate from the type guards to avoid circular references
+const COLLECTION_NAME_PATTERN_INTERNAL = /^(?!system\.)[^$\x00]{1,120}$/;
+function isCollectionNameValid(name: unknown): boolean {
+  return typeof name === 'string' && COLLECTION_NAME_PATTERN_INTERNAL.test(name);
+}
+
+const DATABASE_NAME_PATTERN_INTERNAL = /^[^/\\. "$*<>:|?\x00]{1,64}$/;
+function isDatabaseNameValid(name: unknown): boolean {
+  return typeof name === 'string' && DATABASE_NAME_PATTERN_INTERNAL.test(name);
 }
 
 // ============================================================================
@@ -770,6 +798,38 @@ export interface SessionOption {
   };
 }
 
+/**
+ * Read consistency levels for MongoLake queries.
+ *
+ * MongoLake has two read paths depending on deployment context:
+ *
+ * 1. **ShardDO Path** (Production via Worker): Reads include unflushed writes from the
+ *    in-memory buffer, providing strong consistency with read-your-writes guarantees.
+ *
+ * 2. **Direct Storage Path** (Client library): Reads only from R2/storage (flushed data),
+ *    providing eventual consistency since unflushed writes in ShardDO are not visible.
+ *
+ * ## Consistency Levels
+ *
+ * - `eventual`: Read from storage only (fastest, may miss recent writes)
+ * - `strong`: Read through ShardDO to include unflushed writes (requires ShardDO access)
+ * - `session`: Read-your-writes within a session using read tokens
+ *
+ * ## When to Use Each Level
+ *
+ * | Scenario | Recommended Level | Notes |
+ * |----------|-------------------|-------|
+ * | Analytics queries | `eventual` | Slight staleness acceptable |
+ * | User-facing reads | `strong` | Need latest data |
+ * | After write in same session | `session` | Use readToken from write |
+ * | Local development | `eventual` | Default for client library |
+ * | Production via Worker | `strong` | Default via ShardDO routing |
+ *
+ * @see {@link FindOptions.readConsistency} for configuration
+ * @see docs/ARCHITECTURE.md for detailed consistency model
+ */
+export type ReadConsistency = 'eventual' | 'strong' | 'session';
+
 /** Find options */
 export interface FindOptions extends SessionOption {
   projection?: { [key: string]: 0 | 1 };
@@ -778,6 +838,59 @@ export interface FindOptions extends SessionOption {
   skip?: number;
   hint?: string | { [key: string]: 1 | -1 };
   maxTimeMS?: number;
+  /**
+   * Read consistency level for this query.
+   *
+   * - `eventual`: Read from storage only (default for client library). May miss
+   *   unflushed writes in ShardDO's buffer. Best for analytics and reporting.
+   *
+   * - `strong`: Read through ShardDO to include all writes (requires ShardDO access).
+   *   Use when latest data is required. This is the default when querying via Worker.
+   *
+   * - `session`: Read-your-writes consistency using the provided `afterToken`.
+   *   Ensures reads see all writes up to the token's LSN.
+   *
+   * Note: The client library (Collection class) always uses `eventual` consistency
+   * as it reads directly from storage. For `strong` consistency in production,
+   * route queries through the Worker API which uses ShardDO.
+   *
+   * @default 'eventual' for client library, 'strong' for Worker
+   *
+   * @example
+   * ```typescript
+   * // Client library: eventual consistency (reads from storage)
+   * const docs = await collection.find({ status: 'active' }).toArray();
+   *
+   * // Worker API: strong consistency (reads through ShardDO)
+   * const response = await fetch('/api/db/collection?filter=...');
+   *
+   * // Session consistency with read token
+   * const writeResult = await collection.insertOne(doc);
+   * const docs = await collection.find({}, {
+   *   readConsistency: 'session',
+   *   afterToken: writeResult.readToken,
+   * }).toArray();
+   * ```
+   */
+  readConsistency?: ReadConsistency;
+  /**
+   * Read token for session consistency.
+   *
+   * When `readConsistency` is 'session', this token ensures the read sees
+   * all writes up to the token's LSN. Obtain this token from write operations.
+   *
+   * Format: `{shardId}:{lsn}`
+   *
+   * @example
+   * ```typescript
+   * const result = await collection.insertOne(doc);
+   * const docs = await collection.find({}, {
+   *   readConsistency: 'session',
+   *   afterToken: result.readToken,
+   * }).toArray();
+   * ```
+   */
+  afterToken?: string;
   /**
    * If true, skip corrupted Parquet files instead of failing.
    * Warning: This may cause data loss. Use onCorruptedFile callback

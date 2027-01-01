@@ -16,6 +16,7 @@ import {
   type DocumentSource,
 } from '../../../src/cursor/index.js';
 import type { Document, WithId, Filter, FindOptions } from '../../../src/types.js';
+import { DEFAULT_MAX_TOARRAY_LIMIT } from '../../../src/constants.js';
 
 // =============================================================================
 // Test Helpers
@@ -185,6 +186,72 @@ describe('Cursor', () => {
       const results2 = await cursor.toArray();
       expect(results1).toHaveLength(100);  // First call gets all
       expect(results2).toEqual([]);  // Second call gets none (cursor exhausted)
+    });
+
+    it('should apply default limit when no explicit limit is set', async () => {
+      // Create a source with more documents than DEFAULT_MAX_TOARRAY_LIMIT
+      const largeDocs = generateTestDocs(DEFAULT_MAX_TOARRAY_LIMIT + 1000);
+      const largeSource = createMockSource(largeDocs);
+      const cursor = new Cursor(largeSource, 'test.collection');
+
+      // Spy on console.warn to verify warning is logged
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const results = await cursor.toArray();
+
+      expect(results).toHaveLength(DEFAULT_MAX_TOARRAY_LIMIT);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('default limit')
+      );
+
+      warnSpy.mockRestore();
+    });
+
+    it('should respect explicit limit higher than default', async () => {
+      // Create a source with more documents than DEFAULT_MAX_TOARRAY_LIMIT
+      const largeDocs = generateTestDocs(DEFAULT_MAX_TOARRAY_LIMIT + 5000);
+      const largeSource = createMockSource(largeDocs);
+      const cursor = new Cursor(largeSource, 'test.collection');
+
+      // Set a higher limit than default
+      cursor.limit(DEFAULT_MAX_TOARRAY_LIMIT + 2000);
+
+      // Spy on console.warn - should NOT be called when explicit limit is set
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const results = await cursor.toArray();
+
+      expect(results).toHaveLength(DEFAULT_MAX_TOARRAY_LIMIT + 2000);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      warnSpy.mockRestore();
+    });
+
+    it('should respect explicit limit lower than default', async () => {
+      const cursor = new Cursor(source, 'test.collection');
+      cursor.limit(50);
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const results = await cursor.toArray();
+
+      expect(results).toHaveLength(50);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      warnSpy.mockRestore();
+    });
+
+    it('should not warn when documents are below default limit', async () => {
+      const cursor = new Cursor(source, 'test.collection');
+
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const results = await cursor.toArray();
+
+      expect(results).toHaveLength(100); // Only 100 docs in source
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      warnSpy.mockRestore();
     });
   });
 
